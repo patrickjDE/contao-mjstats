@@ -1,7 +1,23 @@
+parameters:
+  # Shared secret for the userscript import (/_mjs/import). Set it in the project's .env.local;
+  # while it is empty the endpoint answers 503.
+  env(MJS_IMPORT_TOKEN): ''
+
 services:
   _defaults:
     autoconfigure: true
     autowire: true
 
+  Patrickj\Contao\MjsBundle\Calculation\SnapshotCalculator: ~
+  Patrickj\Contao\MjsBundle\Command\RecalculateCommand: ~
   Patrickj\Contao\MjsBundle\Controller\ContentElement\MahjongStats: ~
+  Patrickj\Contao\MjsBundle\Controller\Api\ImportController: ~
+
+  # After Contao's provider (priority 0), so these options win for the import path
+  Patrickj\Contao\MjsBundle\Cors\ImportCorsProvider:
+    tags:
+      - { name: nelmio_cors.options_provider, priority: 10 }
+
   Patrickj\Contao\MjsBundle\DataContainer\MjsCallbacks: ~
+  Patrickj\Contao\MjsBundle\Import\GameImporter: ~
+  Patrickj\Contao\MjsBundle\Import\ReplayAnalyzer: ~

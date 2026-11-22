@@ -2,6 +2,7 @@
 
 namespace Patrickj\Contao\MjsBundle\Import;
 
+use Doctrine\DBAL\ArrayParameterType;
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\ParameterType;
 
@@ -106,6 +107,20 @@ class GameImporter
         $this->storeRounds($gameId, $head, $log, $accountId);
 
         return $uuid;
+    }
+
+    /**
+     * @param list<int> $modeIds
+     *
+     * @return list<string> uuids of the account's games in these modes that have no replay yet, newest first
+     */
+    public function gamesWithoutReplay(int $accountId, array $modeIds): array
+    {
+        return $this->connection->fetchFirstColumn(
+            'SELECT uuid FROM '.self::TABLE.' WHERE accountId = ? AND replayTime IS NULL AND modeId IN (?) ORDER BY startTime DESC',
+            [$accountId, $modeIds],
+            [ParameterType::INTEGER, ArrayParameterType::INTEGER],
+        );
     }
 
     /**

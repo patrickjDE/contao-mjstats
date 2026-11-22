@@ -1,7 +1,8 @@
 # MJS sync userscript
 
-`mjs-sync.user.js` sends your Mahjong Soul (EN) games to the Contao site. It only reads the traffic the
-game client already sends and receives: it never sends a request to the game server itself.
+`mjs-sync.user.js` sends your Mahjong Soul (EN) games to the Contao site. It reads the traffic the game
+client already sends and receives. It only sends requests to the game server itself when you start
+`fetchReplays()` by hand (see below).
 
 ## Server (once)
 
@@ -39,6 +40,25 @@ the client loads there. That is harmless: the server matches games by UUID and u
   filter the records by date and page back to the oldest game.
 - **Replays:** a replay when you open it (the full decoded log, used for per-round stats).
 
+## Fetching missing replays
+
+Per-round stats need a replay for each game. To fetch the ones the server doesn't have yet:
+
+1. Open any replay in the client (its request is copied for the others), then close it again.
+2. In the console:
+   ```js
+   __mjs.sync.fetchReplays()                          // all missing, one every 5-7.5 s
+   __mjs.sync.fetchReplays({ delay: 8000, limit: 100 }) // slower, at most 100
+   ```
+3. Leave the tab open. Progress is logged every 10 replays; `__mjs.sync.replayStatus()` shows it at any time,
+   `__mjs.sync.stopReplays()` stops after the current one.
+
+The list of missing replays comes from the server (ranked games without a replay, newest first), so it works
+the same in every browser, and a stopped run simply continues where it left off. The script stops by itself
+at the first error (e.g. when the game server refuses; `replayStatus().error` says why) or when the connection
+closes. The wait between replays is random, between `delay` and 1.5 × `delay`. The minimum
+delay is 2 s; at the default, about 1600 replays take almost 3 hours.
+
 ## Console commands
 
 | Command | Does |
@@ -46,6 +66,8 @@ the client loads there. That is harmless: the server matches games by UUID and u
 | `__mjs.sync.status()` | Configuration, account, queued items, sent counts, rejections this session |
 | `__mjs.sync.flush()` | Send queued items now |
 | `__mjs.sync.forget()` | Clear the sent log, so everything seen from now on is sent again |
+| `__mjs.sync.fetchReplays({ delay, limit })` | Fetch the replays the server is missing (see above) |
+| `__mjs.sync.replayStatus()` / `stopReplays()` | Progress of / stop the replay fetching |
 | `__mjs.reloadSchema()` | Download the protobuf schema again (after a game update, if decoding fails) |
 
 The token can be read by any script on the game page. If it leaks, change `MJS_IMPORT_TOKEN` and run

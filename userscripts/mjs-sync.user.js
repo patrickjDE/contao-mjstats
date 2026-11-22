@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         MJS sync
 // @namespace    patrickj-mjs
-// @version      1.0.1
-// @description  Passively decodes the Mahjong Soul client's own WebSocket traffic and sends your game list and opened replays to your Contao site.
+// @version      1.1.0
+// @description  Decodes the Mahjong Soul client's own WebSocket traffic and sends your game list and replays to your Contao site; fetches missing replays only when started by hand.
 // @match        https://mahjongsoul.game.yo-star.com/*
 // @require      https://cdn.jsdelivr.net/npm/protobufjs@7.4.0/dist/light/protobuf.min.js#sha256=1da001f4c01a5cd050ebca0668bcb4541b44b57f944ad4661b8a4ccaaf29958b
 // @run-at       document-start
@@ -11,7 +11,7 @@
 // ==/UserScript==
 
 /*
- * This script never talks to the game server. It:
+ * This script only talks to the game server when you start fetchReplays() by hand. Otherwise it:
  *   1. downloads the public protobuf schema (liqi.json) from the game's static web host
  *      (the EN client is a Unity build with the schema compiled in, so it never loads it itself),
  *   2. reads every WebSocket frame the client sends/receives and decodes it with that schema,
@@ -30,6 +30,8 @@
  *   __mjs.sync.status()        configuration, account, queue and sent counts
  *   __mjs.sync.flush()         send queued items now
  *   __mjs.sync.forget()        clear the sent log, so everything seen from now on is sent again
+ *   __mjs.sync.fetchReplays({delay, limit})   fetch the replays the server is missing (open one replay first)
+ *   __mjs.sync.stopReplays() / replayStatus()
  *   __mjs.methods()            counts per decoded method / notification
  *   __mjs.log / __mjs.errors   decoded entries / frames that could not be decoded
  *   __mjs.dump('GameRecord')   download decoded entries (all, or those whose name contains the string)
@@ -118,6 +120,7 @@
 
     function record(entry) {
         try { sync.onDecoded(entry); } catch (e) { console.warn(TAG, 'sync error', e); }
+        if (entry.own) return; // replays fetched by fetchReplays(): synced, but too big for the debug log
 
         if (SENSITIVE.test(entry.name)) {
             for (const k of ['req', 'res', 'data', 'reqRaw', 'resRaw']) {
@@ -296,12 +299,14 @@
                     entry.reqRaw = toBase64(w.data);
                 }
                 requests.set(idx, entry);
+                if (dir === 'out') fetcher.onRequest(ws, entry);
                 return;
             }
 
             if (kind === 3) {
                 const entry = requests.get(idx) || { kind: 'req', name: '(unmatched)', idx, url: ws.url };
                 requests.delete(idx);
+                if (fetcher.isOwn(ws, idx)) entry.own = true;
                 entry.ms = t - (entry.t || t);
                 try {
                     const method = lookupMethod(entry.name);
@@ -316,6 +321,7 @@
                     entry.resRaw = toBase64(w.data);
                 }
                 record(entry);
+                if (entry.own) fetcher.onResponse(ws, idx, entry);
                 return;
             }
 
@@ -388,6 +394,19 @@
                 }
                 enqueue('replay', res.head.uuid, { uuid: res.head.uuid, head: res.head, data: res.dataDecoded });
             }
+        }
+
+        // Ranked games the server has no replay for (newest first), regardless of what this browser sent
+        async function missingReplays() {
+            const cfg = config();
+            if (!cfg || !cfg.url || !cfg.token) throw new Error('not configured, run __mjs.sync.configure(url, token)');
+            if (!accountId) throw new Error('account unknown (login not seen yet)');
+            const url = new URL('missing', cfg.url);
+            url.searchParams.set('accountId', accountId);
+            const res = await origFetch(url, { headers: { Authorization: 'Bearer ' + cfg.token } });
+            const json = await res.json().catch(() => ({}));
+            if (!res.ok) throw new Error(`HTTP ${res.status}: ${json.error || res.statusText}`);
+            return json.uuids || [];
         }
 
         async function post(cfg, body) {
@@ -467,6 +486,9 @@
         return {
             onDecoded,
             flush,
+            missingReplays,
+            // The server says it is missing, so send it even if this browser's log says otherwise
+            unmarkSent(key) { sent.delete(key); },
             configure(url, token) {
                 writeStorage(CONFIG_KEY, { url, token });
                 warnedUnconfigured = false;
@@ -500,13 +522,193 @@
     // ---------- hooks: WebSocket ----------
 
     const OrigWS = window.WebSocket;
+
+    // ---------- replay fetcher (started by hand: __mjs.sync.fetchReplays()) ----------
+
+    // Requests the replays the server is missing through the game's own lobby connection, one at a time
+    // and throttled. Each request is a copy of the client's own fetchGameRecord request (so open any replay
+    // once first), with a request index far above the client's. The responses are decoded and synced like
+    // any other, but hidden from the client, which never asked for them.
+    const fetcher = (() => {
+        const IDX_FIRST = 0xf000;
+        const TIMEOUT_MS = 20000;
+
+        const own = new WeakMap(); // socket -> Map(idx -> callback)
+        let template = null; // { ws, req } of the client's last fetchGameRecord request
+        let nextIdx = IDX_FIRST;
+        let clientIdxClash = false;
+        let running = false;
+        let stopRequested = false;
+        let progress = null;
+
+        const ownFor = ws => { let m = own.get(ws); if (!m) own.set(ws, m = new Map()); return m; };
+        const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+        function isOwn(ws, idx) {
+            const m = own.get(ws);
+            return !!(m && m.has(idx));
+        }
+
+        // Synchronous check for the socket's message listeners: is this one of our responses?
+        function isOwnResponse(ws, data) {
+            if (!(data instanceof ArrayBuffer) || data.byteLength < 3) return false;
+            const b = new Uint8Array(data, 0, 3);
+            return b[0] === 3 && isOwn(ws, b[1] | (b[2] << 8));
+        }
+
+        function onRequest(ws, entry) {
+            if (isOwn(ws, entry.idx)) return;
+            if (entry.idx >= IDX_FIRST && !clientIdxClash) {
+                clientIdxClash = true;
+                stopRequested = true;
+                console.warn(TAG, 'replays: the client uses request index', entry.idx, '- fetching disabled to avoid clashes');
+            }
+            if (entry.name === '.lq.Lobby.fetchGameRecord' && entry.req) template = { ws, req: entry.req };
+        }
+
+        function onResponse(ws, idx, entry) {
+            const m = own.get(ws);
+            const callback = m && m.get(idx);
+            if (!callback) return;
+            // Delete after the current message event, so the client's listeners still skip this frame
+            setTimeout(() => m.delete(idx), 0);
+            callback(entry);
+        }
+
+        function request(uuid) {
+            const { ws, req } = template;
+            const idx = nextIdx;
+            nextIdx = nextIdx >= 0xffff ? IDX_FIRST : nextIdx + 1;
+
+            const type = lookupMethod('.lq.Lobby.fetchGameRecord').resolvedRequestType;
+            const data = type.encode(type.fromObject({ ...req, game_uuid: uuid })).finish();
+            const wrapper = Wrapper.encode({ name: '.lq.Lobby.fetchGameRecord', data }).finish();
+            const frame = new Uint8Array(3 + wrapper.length);
+            frame[0] = 2;
+            frame[1] = idx & 0xff;
+            frame[2] = idx >> 8;
+            frame.set(wrapper, 3);
+
+            return new Promise((resolve, reject) => {
+                // On timeout the index stays registered, so a late answer is still hidden from the client
+                const timer = setTimeout(() => reject(new Error(`no answer within ${TIMEOUT_MS / 1000} s`)), TIMEOUT_MS);
+                ownFor(ws).set(idx, entry => { clearTimeout(timer); resolve(entry); });
+                ws.send(frame);
+            });
+        }
+
+        async function loop(uuids, delay) {
+            try {
+                for (const uuid of uuids) {
+                    if (stopRequested) break;
+                    if (template.ws.readyState !== OrigWS.OPEN) {
+                        console.warn(TAG, 'replays: game connection closed, stopping');
+                        break;
+                    }
+                    progress.current = uuid;
+                    sync.unmarkSent('replay:' + uuid);
+                    try {
+                        const entry = await request(uuid);
+                        if (entry.res && entry.res.error) throw new Error('game server error ' + JSON.stringify(entry.res.error));
+                        if (!entry.res || !entry.res.dataDecoded) throw new Error(entry.resError || 'no inline replay data');
+                        progress.done++;
+                    } catch (e) {
+                        // Stop at the first problem: a refusal or rate limit won't get better by asking again
+                        progress.failed++;
+                        progress.error = `${uuid}: ${e}`;
+                        console.warn(TAG, 'replays: stopping,', uuid, String(e));
+                        break;
+                    }
+                    if (progress.done % 10 === 0) console.log(TAG, `replays: ${progress.done}/${progress.total}`);
+                    await sleep(delay + Math.random() * delay / 2);
+                }
+            } finally {
+                running = false;
+                progress.current = null;
+                console.log(TAG, `replays: finished, ${progress.done} of ${progress.total} fetched`
+                    + (progress.error ? ` (error: ${progress.error})` : stopRequested ? ' (stopped)' : ''));
+            }
+        }
+
+        async function run({ delay = 5000, limit = Infinity } = {}) {
+            if (running) return 'already running, see __mjs.sync.replayStatus()';
+            if (clientIdxClash) return 'disabled: the client uses high request indexes';
+            if (!root) return 'schema not loaded yet';
+            if (!template) return 'open any replay once in this session first, its request is used as the template';
+            if (template.ws.readyState !== OrigWS.OPEN) return 'game connection closed, open a replay again';
+            if (template.ws.binaryType !== 'arraybuffer') return `unsupported binaryType "${template.ws.binaryType}"`;
+            if (delay < 2000) return 'delay must be at least 2000 ms';
+
+            const missing = await sync.missingReplays();
+            const uuids = missing.slice(0, limit);
+            if (!uuids.length) return 'no replays missing';
+
+            running = true;
+            stopRequested = false;
+            progress = { total: uuids.length, missing: missing.length, done: 0, failed: 0, error: null, current: null };
+            console.log(TAG, `replays: fetching ${uuids.length} of ${missing.length} missing, one every ${delay / 1000}-${delay * 1.5 / 1000} s.`
+                + ' Stop with __mjs.sync.stopReplays()');
+            loop(uuids, delay);
+            return `started (${uuids.length} replays)`;
+        }
+
+        return {
+            isOwn,
+            isOwnResponse,
+            onRequest,
+            onResponse,
+            run,
+            stop() {
+                if (!running) return 'not running';
+                stopRequested = true;
+                return 'stopping after the current replay';
+            },
+            status() {
+                return { running, template: !!template, ...(progress || {}) };
+            },
+        };
+    })();
+
+    sync.fetchReplays = fetcher.run;
+    sync.stopReplays = fetcher.stop;
+    sync.replayStatus = fetcher.status;
+
     if (OrigWS) {
+        // The client's message listeners get every frame except the responses to fetchReplays() requests
+        const filtered = new WeakMap(); // client listener -> filtered listener
+        const filter = fn => function (ev) {
+            if (!fetcher.isOwnResponse(this, ev.data)) return fn.call(this, ev);
+        };
+
         class MjsWebSocket extends OrigWS {
             constructor(url, protocols) {
                 super(url, protocols);
-                this.addEventListener('message', ev => {
+                // Registered first, so it decodes a frame before any client listener runs
+                super.addEventListener('message', ev => {
                     try { handleFrame(this, 'in', ev.data); } catch (e) { /* ignore */ }
                 });
+            }
+
+            addEventListener(type, listener, options) {
+                if (type === 'message' && typeof listener === 'function') {
+                    if (!filtered.has(listener)) filtered.set(listener, filter(listener));
+                    return super.addEventListener(type, filtered.get(listener), options);
+                }
+                return super.addEventListener(type, listener, options);
+            }
+
+            removeEventListener(type, listener, options) {
+                const actual = (type === 'message' && filtered.get(listener)) || listener;
+                return super.removeEventListener(type, actual, options);
+            }
+
+            get onmessage() {
+                return this.mjsOnmessage || null;
+            }
+
+            set onmessage(fn) {
+                this.mjsOnmessage = fn;
+                super.onmessage = typeof fn === 'function' ? filter(fn) : fn;
             }
 
             send(data) {

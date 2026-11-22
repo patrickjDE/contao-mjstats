@@ -22,6 +22,9 @@ use Symfony\Component\Routing\Attribute\Route;
  *
  * Answers {"accepted": ["game:<uuid>", "replay:<uuid>"], "failed": [{"key", "error"}]};
  * the userscript remembers accepted keys and never sends them again.
+ *
+ * GET /_mjs/missing?accountId=123
+ * Answers {"uuids": [...]}: ranked games without a replay, newest first (for __mjs.sync.fetchReplays()).
  */
 #[AsController]
 class ImportController
@@ -36,14 +39,12 @@ class ImportController
     }
 
     #[Route('/_mjs/import', name: 'patrickj_mjs_import', methods: ['POST'], defaults: ['_token_check' => false])]
-    public function __invoke(Request $request): Response
+    public function import(Request $request): Response
     {
-        if ('' === $this->token) {
-            return $this->json(['error' => 'import disabled: MJS_IMPORT_TOKEN is not set'], Response::HTTP_SERVICE_UNAVAILABLE);
-        }
+        $denied = $this->checkToken($request);
 
-        if (!hash_equals('Bearer '.$this->token, (string) $request->headers->get('Authorization'))) {
-            return $this->json(['error' => 'invalid token'], Response::HTTP_UNAUTHORIZED);
+        if (null !== $denied) {
+            return $denied;
         }
 
         try {
@@ -97,6 +98,37 @@ class ImportController
         }
 
         return $this->json($result);
+    }
+
+    #[Route('/_mjs/missing', name: 'patrickj_mjs_missing', methods: ['GET'], defaults: ['_token_check' => false])]
+    public function missing(Request $request): Response
+    {
+        $denied = $this->checkToken($request);
+
+        if (null !== $denied) {
+            return $denied;
+        }
+
+        $accountId = $request->query->getInt('accountId');
+
+        if ($accountId <= 0) {
+            return $this->json(['error' => 'accountId missing'], Response::HTTP_BAD_REQUEST);
+        }
+
+        return $this->json(['uuids' => $this->importer->gamesWithoutReplay($accountId, array_keys(SnapshotCalculator::MODES))]);
+    }
+
+    private function checkToken(Request $request): ?Response
+    {
+        if ('' === $this->token) {
+            return $this->json(['error' => 'import disabled: MJS_IMPORT_TOKEN is not set'], Response::HTTP_SERVICE_UNAVAILABLE);
+        }
+
+        if (!hash_equals('Bearer '.$this->token, (string) $request->headers->get('Authorization'))) {
+            return $this->json(['error' => 'invalid token'], Response::HTTP_UNAUTHORIZED);
+        }
+
+        return null;
     }
 
     private function json(array $data, int $status = Response::HTTP_OK): JsonResponse

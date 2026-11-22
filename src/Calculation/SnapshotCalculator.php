@@ -28,7 +28,7 @@ class SnapshotCalculator
 
     // Mahjong Soul ranked mode ids => [room, game type], checked against the game's own match mode
     // table (res/config/lqc.lqbin, "desktop matchmode"). Other ids (events, casual, melee) are not ranked.
-    private const MODES = [
+    public const MODES = [
         2 => ['bronze', 'east'], 3 => ['bronze', 'south'],
         5 => ['silver', 'east'], 6 => ['silver', 'south'],
         8 => ['gold', 'east'], 9 => ['gold', 'south'],

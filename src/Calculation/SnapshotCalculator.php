@@ -118,16 +118,13 @@ class SnapshotCalculator
                 'recentScoreSecond' => isset($scores[1]) ? (string) $scores[1] : null,
                 'recentScoreThird' => isset($scores[2]) ? (string) $scores[2] : null,
                 'recentScoreFourth' => isset($scores[3]) ? (string) $scores[3] : null,
-                'rateFirst' => $this->percent($t['places'][1], $t['games']),
-                'rateSecond' => $this->percent($t['places'][2], $t['games']),
-                'rateThird' => $this->percent($t['places'][3], $t['games']),
-                'rateFourth' => $this->percent($t['places'][4], $t['games']),
+                ...$this->placeRates($t['places'], $t['games']),
                 'rateNegative' => $this->percent($t['negative'], $t['games']),
                 'totalPlayed' => $t['games'],
                 'avgScore' => $t['wins'] ? (int) round($t['winValueSum'] / $t['wins']) : null,
-                'avgRank' => number_format($t['placeSum'] / $t['games'], 2, '.', ''),
+                'avgRank' => $this->decimal($t['placeSum'] / $t['games']),
                 'maxHonba' => $t['replayGames'] ? $t['maxRepeats'] : null,
-                'avgTurns' => $t['wins'] ? number_format($t['winTurnSum'] / $t['wins'], 2, '.', '') : null,
+                'avgTurns' => $t['wins'] ? $this->decimal($t['winTurnSum'] / $t['wins']) : null,
                 'rateWin' => $this->percent($t['wins'], $t['rounds']),
                 'rateTsumo' => $this->percent($t['tsumoWins'], $t['wins']),
                 'rateDealIn' => $this->percent($t['dealIns'], $t['rounds']),
@@ -236,8 +233,41 @@ class SnapshotCalculator
         return self::TIERS[$tier].$stars;
     }
 
+    /**
+     * The client calculates place rates as differences of cumulative rates (3rd = top-3 rate - top-2 rate),
+     * and the float error of that decides how exact halves are rounded: 99/352 = 28.125% shows as 28.13,
+     * 9/32 = 28.125% as 28.12. Checked against every such case in the manually entered snapshots.
+     *
+     * @param array<int, int> $places
+     *
+     * @return array{rateFirst: string, rateSecond: string, rateThird: string, rateFourth: string}
+     */
+    private function placeRates(array $places, int $games): array
+    {
+        $rates = [];
+        $cumulative = 0;
+        $previous = 0.0;
+
+        foreach (['rateFirst', 'rateSecond', 'rateThird', 'rateFourth'] as $i => $column) {
+            $cumulative += $places[$i + 1];
+            $current = $cumulative / $games;
+            $rates[$column] = $this->decimal(($current - $previous) * 100);
+            $previous = $current;
+        }
+
+        return $rates;
+    }
+
     private function percent(int $part, int $total): ?string
     {
-        return $total ? number_format($part / $total * 100, 2, '.', '') : null;
+        return $total ? $this->decimal($part / $total * 100) : null;
+    }
+
+    /**
+     * The client (Unity/C#) rounds half to even, e.g. 5/32 = 15.625% shows as 15.62.
+     */
+    private function decimal(float $value): string
+    {
+        return number_format(round($value, 2, PHP_ROUND_HALF_EVEN), 2, '.', '');
     }
 }

@@ -1,8 +1,8 @@
 # MJS sync userscript
 
 `mjs-sync.user.js` sends your Mahjong Soul (EN) games to the Contao site. It reads the traffic the game
-client already sends and receives. It only sends requests to the game server itself when you start
-`fetchReplays()` by hand (see below).
+client already sends and receives. By default, it only sends requests to the game server itself when you
+start `fetchReplays()` by hand; an optional config toggle can start fetching after game-list rows are uploaded.
 
 ## Server (once)
 
@@ -26,9 +26,23 @@ client already sends and receives. It only sends requests to the game server its
    ```js
    __mjs.sync.configure('https://<site>/_mjs/import', '<token>')
    ```
+   To enable automatic fetching after successful game-list uploads, use the optional third argument:
+   ```js
+   __mjs.sync.configure('https://<site>/_mjs/import', '<token>', { autoFetchReplays: true })
+   ```
+   To change options later without resupplying the URL or token:
+   ```js
+   __mjs.sync.configure({ autoFetchReplays: true })
+   ```
+   Options are updated together, by key: supplied keys change while other saved options and the URL/token remain
+   unchanged. `autoFetchReplays` is off by default; pass `{ autoFetchReplays: false }` to turn it off. Omitting
+   the option when reconfiguring the URL or token preserves its current setting. Configuration is stored in this
+   browser profile.
 4. If you use a content blocker (uMatrix, uBlock in advanced mode, …), allow XHR/fetch from the game page to
    `<site>`, and save the rule.
 5. Open your game records. Within a few seconds the console logs `[MJS] sync: N stored, 0 rejected, 0 still queued`.
+   With automatic fetching enabled, after at least one new game row is stored, replay fetching starts after five
+   seconds. Open any replay once in the current page/session first so the userscript has a request template.
 
 The URL, token and the list of what was already sent are kept in the game page's `localStorage`, so each
 browser or profile is set up separately. A new browser starts with an empty sent log and sends again whatever
@@ -42,7 +56,7 @@ the client loads there. That is harmless: the server matches games by UUID and u
 
 ## Fetching missing replays
 
-Per-round stats need a replay for each game. To fetch the ones the server doesn't have yet:
+Per-round stats need a replay for each game. To manually fetch the ones the server doesn't have yet:
 
 1. Open any replay in the client (its request is copied for the others), then close it again.
 2. In the console:

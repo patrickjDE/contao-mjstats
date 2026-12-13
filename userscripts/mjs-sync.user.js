@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         MJS sync
 // @namespace    patrickj-mjs
-// @version      1.1.0
-// @description  Decodes the Mahjong Soul client's own WebSocket traffic and sends your game list and replays to your Contao site; fetches missing replays only when started by hand.
+// @version      1.1.1
+// @description  Decodes the Mahjong Soul client's own WebSocket traffic and sends your game list and replays to your Contao site; does not actively send requests to the game servers, unless configured that way.
 // @match        https://mahjongsoul.game.yo-star.com/*
 // @require      https://cdn.jsdelivr.net/npm/protobufjs@7.4.0/dist/light/protobuf.min.js#sha256=1da001f4c01a5cd050ebca0668bcb4541b44b57f944ad4661b8a4ccaaf29958b
 // @run-at       document-start
@@ -11,19 +11,20 @@
 // ==/UserScript==
 
 /*
- * This script only talks to the game server when you start fetchReplays() by hand. Otherwise it:
+ * This script only talks to the game server when you start fetchReplays() by hand or enable autoFetchReplays. Otherwise it:
  *   1. downloads the public protobuf schema (liqi.json) from the game's static web host
  *      (the EN client is a Unity build with the schema compiled in, so it never loads it itself),
  *   2. reads every WebSocket frame the client sends/receives and decodes it with that schema,
  *   3. sends game list entries and opened replays to your Contao site (POST /_mjs/import).
  *
  * Setup, once, in the web console (F12) on the game page:
- *   __mjs.sync.configure('https://your-site.example/_mjs/import', 'the MJS_IMPORT_TOKEN value')
+ *   __mjs.sync.configure('https://your-site.example/_mjs/import', 'the MJS_IMPORT_TOKEN value', { autoFetchReplays: true })
  * The URL and token are kept in this page's localStorage.
  *
  * What gets sent, and when:
  *   - game list pages (Records screen, each page you load)   -> one row per game
  *   - a replay when you open it                                -> full decoded log, stored with the game
+ *   - optionally, missing replays after a successful game-list upload -> fetched after a short delay
  * Everything the server confirms is remembered in localStorage and never sent again.
  *
  * Console API:
@@ -339,16 +340,24 @@
         const GAME_BATCH = 50;
         const RETRY_MS = 60000;
         const DEBOUNCE_MS = 1500;
+        const AUTO_FETCH_DELAY_MS = 3000;
 
         const sent = new Set(readStorage(SENT_KEY, []));
         const queue = new Map(); // key -> { key, kind: 'game' | 'replay', payload }
         let accountId = null;
         let timer = null;
+        let autoFetchTimer = null;
         let flushing = false;
         let warnedUnconfigured = false;
         let lastResult = null;
 
         const config = () => readStorage(CONFIG_KEY, null);
+        const configOptions = cfg => ({
+            ...(cfg && Object.prototype.hasOwnProperty.call(cfg, 'autoFetchReplays')
+                ? { autoFetchReplays: cfg.autoFetchReplays }
+                : {}),
+            ...(cfg && cfg.options && typeof cfg.options === 'object' && !Array.isArray(cfg.options) ? cfg.options : {}),
+        });
 
         function enqueue(kind, uuid, payload) {
             if (!uuid) return;
@@ -361,6 +370,18 @@
         function schedule(ms) {
             clearTimeout(timer);
             timer = setTimeout(flush, ms);
+        }
+
+        function scheduleAutoFetch() {
+            clearTimeout(autoFetchTimer);
+            autoFetchTimer = setTimeout(() => {
+                autoFetchTimer = null;
+                const cfg = config();
+                if (!cfg || configOptions(cfg).autoFetchReplays !== true) return;
+                fetcher.run()
+                    .then(result => console.log(TAG, 'replays: auto-fetch', result))
+                    .catch(e => console.warn(TAG, 'replays: auto-fetch failed', e));
+            }, AUTO_FETCH_DELAY_MS);
         }
 
         function markSent(key) {
@@ -452,12 +473,17 @@
             replays.forEach(r => batches.push({ accountId, replays: [r.payload] }));
 
             let accepted = 0;
+            let acceptedGames = 0;
             let failed = 0;
             let networkError = null;
             try {
                 for (const body of batches) {
                     const result = await post(cfg, body);
-                    (result.accepted || []).forEach(key => { markSent(key); accepted++; });
+                    (result.accepted || []).forEach(key => {
+                        markSent(key);
+                        accepted++;
+                        if (key.startsWith('game:')) acceptedGames++;
+                    });
                     // Rejected items will not get better by retrying: drop them from the queue, but don't mark them sent.
                     (result.failed || []).forEach(f => {
                         queue.delete(f.key);
@@ -472,6 +498,8 @@
                 flushing = false;
                 writeStorage(SENT_KEY, [...sent]);
             }
+
+            if (acceptedGames && cfg && configOptions(cfg).autoFetchReplays === true) scheduleAutoFetch();
 
             lastResult = { at: new Date().toISOString(), accepted, failed, error: networkError ? String(networkError) : null };
             if (accepted || failed) console.log(TAG, `sync: ${accepted} stored, ${failed} rejected, ${queue.size} still queued`);
@@ -489,8 +517,18 @@
             missingReplays,
             // The server says it is missing, so send it even if this browser's log says otherwise
             unmarkSent(key) { sent.delete(key); },
-            configure(url, token) {
-                writeStorage(CONFIG_KEY, { url, token });
+            configure(url, token, options = {}) {
+                const next = { ...(config() || {}) };
+                if (arguments.length === 1 && url && typeof url === 'object' && !Array.isArray(url)) {
+                    options = url;
+                } else {
+                    if (url !== undefined) next.url = url;
+                    if (token !== undefined) next.token = token;
+                }
+                options = options && typeof options === 'object' && !Array.isArray(options) ? options : {};
+                next.options = { ...configOptions(next), ...options };
+                delete next.autoFetchReplays;
+                writeStorage(CONFIG_KEY, next);
                 warnedUnconfigured = false;
                 schedule(0);
                 return 'saved';
@@ -507,6 +545,7 @@
                 return {
                     configured: !!(cfg && cfg.url && cfg.token),
                     url: cfg && cfg.url,
+                    autoFetchReplays: !!(cfg && configOptions(cfg).autoFetchReplays === true),
                     accountId,
                     schemaLoaded: !!root,
                     queued: [...queue.keys()],
